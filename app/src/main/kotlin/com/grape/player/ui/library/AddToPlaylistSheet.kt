@@ -18,7 +18,6 @@ import androidx.compose.material3.Divider
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -32,6 +31,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.grape.player.ui.AppViewModel
+import com.grape.player.ui.common.BottomPanel
 import kotlinx.coroutines.launch
 
 /**
@@ -55,7 +55,12 @@ internal fun AddToPlaylistSheet(
     var newName by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    // 自绘底部面板：长列表也只会滚动，不会被截断
+    BottomPanel(
+        visible = true,
+        onDismiss = onDismiss,
+        contentScrollable = false,
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()

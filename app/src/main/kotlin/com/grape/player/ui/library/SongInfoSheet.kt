@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -14,7 +13,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -25,10 +23,10 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import com.grape.player.ui.common.BottomPanel
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -102,14 +100,17 @@ fun SongInfoSheet(
     }
     val usingTrackDisc = trackDisc(item.trackNumber, item.discNumber)
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    // 自绘底部面板：高度上限 90% 屏高、内容自己滚（内外两层滚动区都是自己的），
+    // 底部安全距离由 BottomPanel 的 navigationBarsPadding 负责，这里只留左右内边距。
+    BottomPanel(
+        visible = true,
+        onDismiss = onDismiss,
+        contentScrollable = false,
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp)
-                // 手势条 / 导航条避让：「编辑元数据」按钮不再贴着屏幕底缘（手势导航的手机上
-                // 原来只有固定 12dp，按钮会被系统手势条压住），底部按系统 inset 再留出安全距离
-                .windowInsetsPadding(WindowInsets.navigationBars),
+                .padding(horizontal = 20.dp),
         ) {
             // 只有这块内容滚动（上限 360dp，够放封面 + 6 行信息，超长才出滚动条），
             // 下面的按钮放在滚动区外面 —— 它在任何情况下都贴在弹窗最下方，不用先往下滑。

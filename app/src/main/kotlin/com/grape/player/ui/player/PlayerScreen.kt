@@ -16,6 +16,7 @@ import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -50,7 +51,6 @@ import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
@@ -81,6 +81,7 @@ import com.grape.player.BuildConfig
 import com.grape.player.ui.AppViewModel
 import com.grape.player.ui.library.SongInfoSheet
 import com.grape.player.playback.PlayerController
+import com.grape.player.ui.common.BottomPanel
 import com.grape.player.data.MediaItemLite as MediaItem
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -553,19 +554,20 @@ fun PlayerScreen(
 
     // 播放列表弹层（队列）。整块抽成独立组件 QueueSheet：它只吃 QueueSnapshot（@Immutable），
     // 播放进度每 250ms 刷新一次时，这一千多行的列表不会跟着整张重组。
-    if (showQueue) {
-        // queueVersion 每次换队列/删曲/调序都会 +1，靠它让弹层拿到最新快照
-        val queue = remember(showQueue, pageState.queueVersion) { vm.player.queue() }
-        QueueSheet(
-            snapshot = remember(queue, pageState.currentIndex) {
-                QueueSnapshot(items = queue, currentIndex = pageState.currentIndex)
-            },
-            // 两个 lambda 用 remember 固定住实例：每次重组都新建 lambda 会让 QueueSheet
-            // 无法跳过重组（参数 equals 不成立），前面那条"只吃稳定快照"就白费了
-            onDismiss = dismissQueue,
-            onPick = pickQueueItem,
-        )
-    }
+    // queueVersion 每次换队列/删曲/调序都会 +1，靠它让弹层拿到最新快照
+    val queue = remember(showQueue, pageState.queueVersion) { vm.player.queue() }
+    // 播放列表弹层：整块自己画（遮罩 + 底部面板），不用 ModalBottomSheet ——
+    // 原因见 QueueSheet 的注释：M3 的下滑关闭没法单独关掉，会和"只能 × / 点外面关"打架。
+    QueueSheet(
+        visible = showQueue,
+        snapshot = remember(queue, pageState.currentIndex) {
+            QueueSnapshot(items = queue, currentIndex = pageState.currentIndex)
+        },
+        // 两个 lambda 用 remember 固定住实例：每次重组都新建 lambda 会让 QueueSheet
+        // 无法跳过重组（参数 equals 不成立），前面那条"只吃稳定快照"就白费了
+        onDismiss = dismissQueue,
+        onPick = pickQueueItem,
+    )
 
     // 歌曲信息弹层（竖三点入口）
     if (showInfoSheet) {
@@ -614,7 +616,12 @@ fun PlayerScreen(
             formatLocal = current?.url?.let { vm.lyricTranslationFirst(it) } ?: false
         }
 
-        ModalBottomSheet(onDismissRequest = { showLyricSettings = false }) {
+        // 自绘底部面板（M3 弹层内容长了会被截断，且下滑关闭没法单独关掉）
+        BottomPanel(
+            visible = true,
+            onDismiss = { showLyricSettings = false },
+            contentScrollable = false,
+        ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -871,66 +878,41 @@ private data class QueueSnapshot(
 /**
  * 播放列表（队列）弹层。
  *
- * 只在 showQueue = true 时进入组合，所以内部的 LaunchedEffect(Unit) 等价于"打开时跑一次"。
+ * **为什么不用 ModalBottomSheet**：material3 1.3.2 的弹层自带"下滑关闭 / 上拖展开"的
+ * anchoredDraggable，而且没有关闭它的开关（`sheetGesturesEnabled` 是更高版本才有的）。
+ * 试过用 `confirmValueChange` 拒绝滑到 Hidden —— 滑动确实关不掉了，但 M3 的遮罩点击走的是
+ * "先自己 hide()，成功了才回调 onDismissRequest"，hide 被拒绝后回调根本不发生，
+ * 于是"点弹层外面关不掉"（实测复现）。
+ *
+ * 所以这里自己画：一个可点击的遮罩 + 贴底的 Surface 面板，进出场用 AnimatedVisibility。
+ *  - 关闭只有两个入口：右上角 ×、点遮罩；
+ *  - 面板与遮罩都把竖向拖拽吃掉（`detectVerticalDragGestures`），既不会把面板拖走，
+ *    也不会穿透到播放页的"下拉关闭"手势；
+ *  - 列表本身的滚动不受影响：手势在 Main 阶段先给列表（子）消费，列表不吃才会落到这里。
  */
-@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 private fun QueueSheet(
+    visible: Boolean,
     snapshot: QueueSnapshot,
     onDismiss: () -> Unit,
     onPick: (Int) -> Unit,
 ) {
-    val scope = rememberCoroutineScope()
     val queueListState = rememberLazyListState()
-    // 用户是否正在拖这个列表。用它而不是 isScrollInProgress：后者连上面那次
+    // 用户是否正在拖这个列表。用它而不是 isScrollInProgress：后者连下面那次
     // 程序化的 scrollToItem 也算「正在滚动」，会把自己刚滚完的定位误判成用户操作。
     val dragging by queueListState.interactionSource.collectIsDraggedAsState()
 
-    // 弹层是**固定**的：不能靠滑动关掉，也不能被拖动改变高度。
-    // material3 1.3.2 的 ModalBottomSheet 没有 sheetGesturesEnabled 开关，所以分两条路堵：
-    //  1) confirmValueChange 拒绝一切"滑到 Hidden"的变化 —— 手指下滑时弹层会回弹，但永远关不掉，
-    //     关闭只剩下 × 和点遮罩两个入口（close() 会先放开这个闸门再走 hide 动画）；
-    //  2) 列表的嵌套滚动余量被 blockSheetDrag 吃掉 —— 滚到顶再下滑不会把弹层拽下去，
-    //     行位置因此不会跟着手指跑（这就是"每首歌看起来不固定"的来源）。
-    // 同时不再给整块内容挂竖向手势消费者：那会跟列表抢手势，表现就是"滑动有时滑不动"。
-    var allowHide by remember { mutableStateOf(false) }
-    val sheetState = androidx.compose.material3.rememberModalBottomSheetState(
-        skipPartiallyExpanded = true,
-        confirmValueChange = { target -> allowHide || target != androidx.compose.material3.SheetValue.Hidden },
-    )
-    // 列表滚到头之后剩下的竖向手势在这里被吃掉，不再向上传给弹层的 anchoredDraggable
-    val blockSheetDrag = remember {
-        object : androidx.compose.ui.input.nestedscroll.NestedScrollConnection {
-            override fun onPostScroll(
-                consumed: androidx.compose.ui.geometry.Offset,
-                available: androidx.compose.ui.geometry.Offset,
-                source: androidx.compose.ui.input.nestedscroll.NestedScrollSource,
-            ): androidx.compose.ui.geometry.Offset = available
-        }
-    }
-    // 关闭统一走 hide() 的下滑动画，动画结束再真正移除弹层
-    val close: () -> Unit = {
-        allowHide = true
-        scope.launch { sheetState.hide() }.invokeOnCompletion {
-            if (!sheetState.isVisible) onDismiss()
-            allowHide = false
-        }
-    }
-
-    // 打开时把当前播放曲目滚到列表中部 —— 两处"什么时候动列表"的坑：
-    //  1) 原来是「先 scrollToItem(current) → delay(50) → animateScrollBy(-半屏)」。
-    //     animateScrollBy 走 MutatePriority.Default，用户在这期间按下手指开始拖（UserInput）
-    //     时它不会被取消，而是排队等松手那一刻才执行 —— 表现就是"滑了一下，松手列表自己
-    //     往回窜半屏"。现在改成一次 scrollToItem(index, -半屏)，直接落到目标位置，不播动画。
-    //  2) 原来 key 里有 state.currentIndex：一首播完切下一首就重跑一遍，正在翻列表时会被
-    //     拽回新歌那一行。现在只在打开时跑一次。
-    LaunchedEffect(Unit) {
+    // 每次"打开"都把当前播放曲目滚到列表中部（关闭时不动列表）：
+    //  1) 不用 animateScrollBy：它走 MutatePriority.Default，用户按下手指拖动时不会被取消，
+    //     而是排队等松手才执行 —— 表现就是"滑了一下，松手列表自己往回窜半屏"。
+    //     现在一次 scrollToItem(index, -半屏) 直接落位。
+    //  2) key 里不带 currentIndex：否则一首播完切下一首就重跑一遍，会把正在翻的列表拽走。
+    LaunchedEffect(visible) {
+        if (!visible) return@LaunchedEffect
         val items = snapshot.items
         if (items.isEmpty()) return@LaunchedEffect
         val current = snapshot.currentIndex.coerceIn(0, items.lastIndex)
-        // 先保证第一帧就能看到当前曲（后面拿不到行高时就停在这个位置）
         queueListState.scrollToItem(current)
-        // 行高与视口高度要等测量完才知道：等一两帧，最多 300ms
         val metrics = withTimeoutOrNull(300) {
             snapshotFlow {
                 val info = queueListState.layoutInfo
@@ -945,99 +927,89 @@ private fun QueueSheet(
         if (half > 0) queueListState.scrollToItem(current, -half)
     }
 
-    ModalBottomSheet(
-        onDismissRequest = close,
-        sheetState = sheetState,
-        dragHandle = null,
+    // 自绘底部面板（统一组件）：固定高度、只能 × 或点遮罩关闭
+    BottomPanel(
+        visible = visible,
+        onDismiss = onDismiss,
+        contentScrollable = false,
     ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-            // 标题栏：标题在左、叉号在右。
-            // start 用 20dp —— 和下面歌曲行的 horizontal 内边距完全一致，标题文字正好压在
-            // 序号那一列上；end 只用 4dp —— IconButton 自身有 48dp 触摸区，图标居中后离
-            // 屏幕右边缘还有 16dp，不会贴边。
-            // 这一行没有可滚动子节点，竖向拖拽本来会直达弹层把它拽下来，所以就地吃掉。
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 20.dp, end = 4.dp)
-                    .pointerInput(Unit) {
-                        detectVerticalDragGestures { change, _ -> change.consume() }
-                    },
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    "播放列表 · ${snapshot.items.size} 首",
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 1,
-                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                IconButton(onClick = close) {
-                    Icon(Icons.Filled.Close, contentDescription = "关闭播放列表")
-                }
+        // 标题栏：标题在左、叉号在右。
+        // start 用 20dp —— 和下面歌曲行的左右内边距一致，标题正好压在序号那一列上；
+        // end 只用 4dp —— IconButton 自带 48dp 触摸区，图标居中后不会贴边。
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 20.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "播放列表 · ${snapshot.items.size} 首",
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            IconButton(onClick = onDismiss) {
+                Icon(Icons.Filled.Close, contentDescription = "关闭播放列表")
             }
-            LazyColumn(
-                state = queueListState,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(440.dp)
-                    .nestedScroll(blockSheetDrag),
-            ) {
-                // key 用 url：队列整体换掉 / 整体调序时行不会错位复用
-                itemsIndexed(snapshot.items, key = { _, it -> it.url }) { idx, it ->
-                    val isCurrent = idx == snapshot.currentIndex
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            // 行高固定：以前高度是"内容决定"的 —— 有艺术家的行是两行文字（更高），
-                            // 艺术家为空的行只有一行（更矮），队列里就会长短不一。现在统一 56dp，
-                            // 两行文字在其中垂直居中（1.5 倍字体也放得下）。
-                            .height(56.dp)
-                            .clickable { onPick(idx) }
-                            .background(
-                                if (isCurrent) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
-                                else MaterialTheme.colorScheme.surface,
-                            )
-                            // 竖向留白由上面的固定行高提供，这里只管左右内边距
-                            .padding(horizontal = 20.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        // 序号列固定 40dp：labelMedium 下四位数（3999）在原来的 28dp 里会被裁掉
-                        // 最后一位，显示成"398-"；40dp 给四位数留了余量。列宽固定是为了让
-                        // 所有歌名的左边缘始终对齐。
-                        Text(
-                            "${idx + 1}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (isCurrent) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(width = 40.dp, height = 20.dp),
+        }
+        LazyColumn(
+            state = queueListState,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(440.dp),
+        ) {
+            // key 用 url：队列整体换掉 / 整体调序时行不会错位复用
+            itemsIndexed(snapshot.items, key = { _, it -> it.url }) { idx, it ->
+                val isCurrent = idx == snapshot.currentIndex
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        // 行高固定 56dp：高度不能再由内容决定（有艺术家是两行、没有是一行），
+                        // 否则队列里长短不一。两行文字在其中垂直居中，1.5 倍字体也放得下。
+                        .height(56.dp)
+                        .clickable { onPick(idx) }
+                        .background(
+                            if (isCurrent) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+                            else MaterialTheme.colorScheme.surface,
                         )
-                        Column(modifier = Modifier.weight(1f)) {
+                        .padding(horizontal = 20.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    // 序号列固定 40dp：labelMedium 下四位数（3999）放得下，
+                    // 且所有歌名的左边缘始终对齐
+                    Text(
+                        "${idx + 1}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (isCurrent) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(width = 40.dp, height = 20.dp),
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            it.title,
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 1,
+                            color = if (isCurrent) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurface,
+                        )
+                        if (it.artist.isNotBlank()) {
                             Text(
-                                it.title,
-                                style = MaterialTheme.typography.bodyMedium,
-                                maxLines = 1,
+                                it.artist,
+                                style = MaterialTheme.typography.bodySmall,
+                                // 与其它页面的「正在播放」一致：歌名 / 艺术家都用主色
                                 color = if (isCurrent) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.onSurface,
-                            )
-                            if (it.artist.isNotBlank()) {
-                                Text(
-                                    it.artist,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    // 与其它页面的「正在播放」一致：歌名 / 艺术家都用主色
-                                    color = if (isCurrent) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                        if (isCurrent) {
-                            Text(
-                                "正在播放",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
                             )
                         }
+                    }
+                    if (isCurrent) {
+                        Text(
+                            "正在播放",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
                     }
                 }
             }
